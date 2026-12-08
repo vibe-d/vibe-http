@@ -457,6 +457,8 @@ bool handleCache(scope HTTPServerRequest req, scope HTTPServerResponse res, ETag
 	// https://tools.ietf.org/html/rfc7232#section-6
 	string lastModifiedString;
 	if (last_modified != SysTime.init) {
+		// only UTC is allowed: https://tools.ietf.org/html/rfc9110.html#section-5.6.7
+		last_modified.timezone = UTC();
 		lastModifiedString = toRFC822DateTimeString(last_modified);
 		res.headers["Last-Modified"] = lastModifiedString;
 	}
