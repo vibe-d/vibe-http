@@ -59,8 +59,16 @@ struct HTTP2FrameStreamDependency {
 		return streamId != 0;
 	}
 
-	void fill(R)(ref R src) @safe @nogc if (is(ElementType!R : ubyte))
+	/// not @nogc: the error path allocates an HTTP2Exception
+	void fill(R)(ref R src) @safe if (is(ElementType!R : ubyte))
 	{
+		// the range primitives used below are guarded by asserts only, so the
+		// required input size must be validated against the actual input first;
+		// 4 bytes are needed for the promised stream id (PUSH_PROMISE),
+		// 5 bytes for the stream dependency plus weight otherwise
+		enforceHTTP2(src.length >= (isPushPromise ? 4 : 5),
+			"Insufficient input for stream dependency", HTTP2Error.PROTOCOL_ERROR);
+
 		uint first = src.takeExactly(4).fromBytes(4);
 		exclusive = first & (cast(ulong)1 << 32);
 		streamId = first & ((cast(ulong)1 << 32) - 1);
@@ -97,7 +105,14 @@ void unpackHTTP2Frame(R, T)(ref R payloadDst, T src, HTTP2FrameHeader header, re
 	switch (header.type) {
 		case HTTP2FrameType.DATA:
 			if (header.flags & 0x8) { // padding is set, first bit is pad length
-				len -= cast(size_t)src.front + 1;
+				// the frame must actually contain the pad length octet; checking
+				// `len` first also keeps `src.front` from reading an empty range
+				enforceHTTP2(len >= 1 && src.length >= 1,
+					"Frame payload too small for pad length", HTTP2Error.PROTOCOL_ERROR);
+				auto pad = cast(size_t)src.front;
+				// `len -= pad + 1` must not underflow
+				enforceHTTP2(pad + 1 <= len, "Invalid pad length", HTTP2Error.PROTOCOL_ERROR);
+				len -= pad + 1;
 				src.popFront();
 				enforceHTTP2(src.length >= len, "Invalid pad length", HTTP2Error.PROTOCOL_ERROR);
 			}
@@ -112,11 +127,22 @@ void unpackHTTP2Frame(R, T)(ref R payloadDst, T src, HTTP2FrameHeader header, re
 
 		case HTTP2FrameType.HEADERS:
 			if (header.flags & 0x8) { // padding is set, first bit is pad length
-				len -= cast(size_t)src.front + 1;
+				// the frame must actually contain the pad length octet; checking
+				// `len` first also keeps `src.front` from reading an empty range
+				enforceHTTP2(len >= 1 && src.length >= 1,
+					"Frame payload too small for pad length", HTTP2Error.PROTOCOL_ERROR);
+				auto pad = cast(size_t)src.front;
+				// `len -= pad + 1` must not underflow
+				enforceHTTP2(pad + 1 <= len, "Invalid pad length", HTTP2Error.PROTOCOL_ERROR);
+				len -= pad + 1;
 				src.popFront();
 				enforceHTTP2(src.length >= len, "Invalid pad length", HTTP2Error.PROTOCOL_ERROR);
 			}
 			if (header.flags & 0x20) { // priority is set, fill `sdep`
+				// the 5-byte stream dependency must be present so that
+				// `len -= 5` cannot underflow
+				enforceHTTP2(len >= 5, "Frame payload too small for stream priority",
+					HTTP2Error.PROTOCOL_ERROR);
 				sdep.fill(src);
 				len -= 5;
 			}
@@ -163,10 +189,21 @@ void unpackHTTP2Frame(R, T)(ref R payloadDst, T src, HTTP2FrameHeader header, re
 
 		case HTTP2FrameType.PUSH_PROMISE:
 			if (header.flags & 0x8) { // padding is set, first bit is pad length
-				len -= cast(size_t)src.front + 1;
+				// the frame must actually contain the pad length octet; checking
+				// `len` first also keeps `src.front` from reading an empty range
+				enforceHTTP2(len >= 1 && src.length >= 1,
+					"Frame payload too small for pad length", HTTP2Error.PROTOCOL_ERROR);
+				auto pad = cast(size_t)src.front;
+				// `len -= pad + 1` must not underflow
+				enforceHTTP2(pad + 1 <= len, "Invalid pad length", HTTP2Error.PROTOCOL_ERROR);
+				len -= pad + 1;
 				src.popFront();
 				enforceHTTP2(src.length >= len, "Invalid pad length", HTTP2Error.PROTOCOL_ERROR);
 			}
+			// the 4-byte promised stream id must be present so that
+			// `len -= 4` cannot underflow
+			enforceHTTP2(len >= 4, "Frame payload too small for promised stream id",
+				HTTP2Error.PROTOCOL_ERROR);
 			sdep.isPushPromise = true;
 			sdep.fill(src);
 			len -= 4;
