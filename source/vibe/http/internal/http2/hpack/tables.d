@@ -217,11 +217,21 @@ HTTP2SettingValue computeEntrySize(HTTP2HeaderTableField f) @safe
 
 private struct DynamicTable {
 	private {
-		// default table is 4096 octs. / n. octets of an empty HTTP2HeaderTableField struct (32)
-		RingBuffer!(HTTP2HeaderTableField, DEFAULT_DYNAMIC_TABLE_SIZE / HTTP2HeaderTableField.sizeof, false) m_table;
+		// minimum size of an entry as per RFC 7541, section 4.1: the entry
+		// size is name.length + value.length + 32 octets, so even an empty
+		// header field occupies 32 octets of the dynamic table
+		enum minEntrySize = 32;
+
+		// default table is 4096 octets; sized to hold the maximum possible
+		// number of entries (4096 / 32 == 128) instead of
+		// DEFAULT_DYNAMIC_TABLE_SIZE / HTTP2HeaderTableField.sizeof (85), which
+		// overflowed once more than 85 entries were inserted (see the
+		// unittest below)
+		RingBuffer!(HTTP2HeaderTableField, DEFAULT_DYNAMIC_TABLE_SIZE / minEntrySize, false) m_table;
 
 		// extra table is a circular buffer, initially empty, used when
-		// maxsize > DEFAULT_DYNAMIC_TABLE_SIZE
+		// maxsize > DEFAULT_DYNAMIC_TABLE_SIZE or when the default table
+		// is full; grown lazily in insert() as entries are added
 		RingBuffer!HTTP2HeaderTableField m_extraTable;
 
 		// as defined in SETTINGS_HEADER_TABLE_SIZE
@@ -240,11 +250,6 @@ private struct DynamicTable {
 	this(HTTP2SettingValue ms) @trusted nothrow
 	{
 		m_maxsize = ms;
-
-		if (ms > DEFAULT_DYNAMIC_TABLE_SIZE) {
-			m_extraTable.capacity = (ms - DEFAULT_DYNAMIC_TABLE_SIZE) / HTTP2HeaderTableField
-				.sizeof;
-		}
 	}
 
 	@property void dispose() nothrow
@@ -283,8 +288,17 @@ private struct DynamicTable {
 			remove();
 		}
 
-		// insert
-		if (m_size + nsize > DEFAULT_DYNAMIC_TABLE_SIZE) {
+		// insert; entries that do not fit into the 4096 octet budget go to
+		// the extra table. The full check is defense in depth: the fixed
+		// table is sized to hold the maximum possible number of entries
+		// (4096 / 32), but an entry must never be written into a full
+		// fixed-capacity ring buffer, no matter how m_maxsize evolves or
+		// how entry sizes are accounted.
+		if (m_size + nsize > DEFAULT_DYNAMIC_TABLE_SIZE || m_table.full) {
+			// grow the extra table lazily; it needs at most
+			// (m_maxsize - DEFAULT_DYNAMIC_TABLE_SIZE) / 32 slots
+			if (m_extraTable.full)
+				m_extraTable.capacity = m_extraTable.capacity * 2 + 1;
 			m_extraTable.put(header);
 			m_extraIndex++;
 		} else {
