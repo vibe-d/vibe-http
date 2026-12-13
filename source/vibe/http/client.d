@@ -209,7 +209,7 @@ auto connectHTTP(string host, ushort port = 0, bool use_tls = false, const(HTTPC
 
 	auto ckey = ConnInfo(host, port, use_tls, sttngs);
 
-	ConnectionPool!HTTPClient pool;
+	static ConnectionPool!HTTPClient pool;
 	foreach (ref c; s_connections[]) {
 		if (c[0] == ckey) {
 			pool = c[1];
