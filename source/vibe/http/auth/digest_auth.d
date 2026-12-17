@@ -52,7 +52,9 @@ class DigestAuthInfo
 	NonceState checkNonce(string nonce, scope const HTTPServerRequest req)
 	{
 		auto now = Clock.currTime(UTC()).stdTime();
-		ubyte[] decoded = Base64.decode(nonce);
+		ubyte[] decoded;
+		try decoded = Base64.decode(nonce);
+		catch (Base64Exception e) return NonceState.Invalid;
 		if (decoded.length != now.sizeof + secret.length) return NonceState.Invalid;
 		auto timebytes = decoded[0 .. now.sizeof];
 		auto time = () @trusted { return (cast(typeof(now)[])timebytes)[0]; } ();
@@ -61,7 +63,8 @@ class DigestAuthInfo
 		md5.put(timebytes);
 		md5.put(secret);
 		auto data = md5.finish();
-		if (data[] != decoded[now.sizeof .. $]) return NonceState.Invalid;
+		if (!() @trusted { return secureEqual(data[], decoded[now.sizeof .. $]); }())
+			return NonceState.Invalid;
 		return NonceState.Valid;
 	}
 }
@@ -74,6 +77,21 @@ unittest
 	assert(authInfo.checkNonce(nonce, req) == NonceState.Valid);
 }
 
+unittest
+{
+	auto authInfo = new DigestAuthInfo;
+	auto req = createTestHTTPServerRequest(URL("http://localhost/"));
+	assert(authInfo.checkNonce("!!!", req) == NonceState.Invalid);
+
+	authInfo.realm = "testrealm";
+	DigestHashCallback pwhash = (string r, string u) => createDigestPassword(r, u, "secret");
+	bool stale;
+	string username;
+	req.headers["Authorization"] = "Digest username=\"user\", realm=\"testrealm\", nonce=\"!!!\", uri=\"/\", response=\"r\"";
+	assert(!checkDigest(req, authInfo, pwhash, stale, username));
+	assert(!stale);
+}
+
 private bool checkDigest(scope HTTPServerRequest req, DigestAuthInfo info, scope DigestHashCallback pwhash, out bool stale, out string username)
 {
 	stale = false;
@@ -83,17 +101,24 @@ private bool checkDigest(scope HTTPServerRequest req, DigestAuthInfo info, scope
 	if (pauth && (*pauth).startsWith("Digest ")) {
 		string realm, nonce, response, uri, algorithm;
 		foreach (param; split((*pauth)[7 .. $], ",")) {
-			auto kv = split(param, "=");
-			switch (kv[0].strip().toLower()) {
+			auto eq = param.indexOf('=');
+			if (eq <= 0) continue;
+			auto value = param[eq + 1 .. $].strip();
+			if (value.length < 2 || value[0] != '"' || value[$ - 1] != '"') continue;
+			value = value[1 .. $ - 1];
+			switch (param[0 .. eq].strip().toLower()) {
 				default: break;
-				case "realm": realm = param.stripLeft()[7..$-1]; break;
-				case "username": username = param.stripLeft()[10..$-1]; break;
-				case "nonce": nonce = kv[1][1..$-1]; break;
-				case "uri": uri = param.stripLeft()[5..$-1]; break;
-				case "response": response = kv[1][1..$-1]; break;
-				case "algorithm": algorithm = kv[1][1..$-1]; break;
+				case "realm": realm = value; break;
+				case "username": username = value; break;
+				case "nonce": nonce = value; break;
+				case "uri": uri = value; break;
+				case "response": response = value; break;
+				case "algorithm": algorithm = value; break;
 			}
 		}
+
+		if (uri != req.requestURI && uri != req.requestPath.toString)
+			throw new HTTPStatusException(HTTPStatus.badRequest, "Digest URI parameter mismatch");
 
 		if (realm != info.realm)
 			return false;
@@ -109,10 +134,85 @@ private bool checkDigest(scope HTTPServerRequest req, DigestAuthInfo info, scope
 		auto ha1 = pwhash(realm, username);
 		auto ha2 = toHexString!(LetterCase.lower)(md5Of(httpMethodString(req.method) ~ ":" ~ uri));
 		auto calcresponse = toHexString!(LetterCase.lower)(md5Of(ha1 ~ ":" ~ nonce ~ ":" ~ ha2 ));
-		if (response[] == calcresponse[])
+		if (() @trusted { return secureEqual(response[], calcresponse[]); }())
 			return true;
 	}
 	return false;
+}
+
+unittest
+{
+	auto info = new DigestAuthInfo;
+	info.realm = "testrealm";
+	auto req = createTestHTTPServerRequest(URL("http://localhost/admin"));
+	auto nonce = info.createNonce(req);
+	DigestHashCallback pwhash = (string r, string u) => createDigestPassword(r, u, "secret");
+	auto ha1 = createDigestPassword("testrealm", "user", "secret");
+	bool stale;
+	string username;
+
+	string authHeader(string u)
+	{
+		string ha2 = toHexString!(LetterCase.lower)(md5Of("GET:" ~ u));
+		string response = toHexString!(LetterCase.lower)(md5Of(ha1 ~ ":" ~ nonce ~ ":" ~ ha2));
+		return "Digest username=\"user\", realm=\"testrealm\", nonce=\"" ~ nonce ~ "\", uri=\"" ~ u ~ "\", response=\"" ~ response ~ "\"";
+	}
+
+	req.headers["Authorization"] = authHeader("/public");
+	try {
+		checkDigest(req, info, pwhash, stale, username);
+		assert(false);
+	}
+	catch (HTTPStatusException e) assert(e.status == HTTPStatus.badRequest);
+	catch (Exception e) assert(false);
+
+	req.headers["Authorization"] = authHeader("/admin");
+	assert(checkDigest(req, info, pwhash, stale, username));
+	assert(username == "user");
+}
+
+unittest
+{
+	auto info = new DigestAuthInfo;
+	info.realm = "testrealm";
+	auto req = createTestHTTPServerRequest(URL("http://localhost/"));
+	DigestHashCallback pwhash = (string r, string u) => createDigestPassword(r, u, "secret");
+	bool stale;
+	string username;
+
+	req.headers["Authorization"] = "Digest uri=\"/\",nonce=x";
+	assert(!checkDigest(req, info, pwhash, stale, username));
+
+	req.headers["Authorization"] = "Digest uri=\"/\",username";
+	assert(!checkDigest(req, info, pwhash, stale, username));
+
+	req.headers["Authorization"] = "Digest realm=\"testrealm\", uri, response=";
+	checkDigest(req, info, pwhash, stale, username).assertThrown();
+
+	req.headers["Authorization"] = "Digest =x, realm=\"testrealm\", uri=\"/\", nonce=n, response=\"r\"";
+	assert(!checkDigest(req, info, pwhash, stale, username));
+	assert(username == "");
+}
+
+unittest
+{
+	auto info = new DigestAuthInfo;
+	info.realm = "testrealm";
+	auto req = createTestHTTPServerRequest(URL("http://localhost/admin"));
+	auto nonce = info.createNonce(req);
+	auto decoded = Base64.decode(nonce);
+	decoded[$ - 1] ^= 1;
+	assert(info.checkNonce(Base64.encode(decoded), req) == NonceState.Invalid);
+
+	DigestHashCallback pwhash = (string r, string u) => createDigestPassword(r, u, "secret");
+	auto ha1 = createDigestPassword("testrealm", "user", "secret");
+	string ha2 = toHexString!(LetterCase.lower)(md5Of("GET:/admin"));
+	string response = toHexString!(LetterCase.lower)(md5Of(ha1 ~ ":" ~ nonce ~ ":" ~ ha2));
+	response = response[0 .. $ - 1] ~ (response[$ - 1] == '0' ? "1" : "0");
+	bool stale;
+	string username;
+	req.headers["Authorization"] = "Digest username=\"user\", realm=\"testrealm\", nonce=\"" ~ nonce ~ "\", uri=\"/admin\", response=\"" ~ response ~ "\"";
+	assert(!checkDigest(req, info, pwhash, stale, username));
 }
 
 /**
