@@ -63,7 +63,8 @@ class DigestAuthInfo
 		md5.put(timebytes);
 		md5.put(secret);
 		auto data = md5.finish();
-		if (data[] != decoded[now.sizeof .. $]) return NonceState.Invalid;
+		if (!() @trusted { return secureEqual(data[], decoded[now.sizeof .. $]); }())
+			return NonceState.Invalid;
 		return NonceState.Valid;
 	}
 }
@@ -133,7 +134,7 @@ private bool checkDigest(scope HTTPServerRequest req, DigestAuthInfo info, scope
 		auto ha1 = pwhash(realm, username);
 		auto ha2 = toHexString!(LetterCase.lower)(md5Of(httpMethodString(req.method) ~ ":" ~ uri));
 		auto calcresponse = toHexString!(LetterCase.lower)(md5Of(ha1 ~ ":" ~ nonce ~ ":" ~ ha2 ));
-		if (response[] == calcresponse[])
+		if (() @trusted { return secureEqual(response[], calcresponse[]); }())
 			return true;
 	}
 	return false;
@@ -191,6 +192,27 @@ unittest
 	req.headers["Authorization"] = "Digest =x, realm=\"testrealm\", uri=\"/\", nonce=n, response=\"r\"";
 	assert(!checkDigest(req, info, pwhash, stale, username));
 	assert(username == "");
+}
+
+unittest
+{
+	auto info = new DigestAuthInfo;
+	info.realm = "testrealm";
+	auto req = createTestHTTPServerRequest(URL("http://localhost/admin"));
+	auto nonce = info.createNonce(req);
+	auto decoded = Base64.decode(nonce);
+	decoded[$ - 1] ^= 1;
+	assert(info.checkNonce(Base64.encode(decoded), req) == NonceState.Invalid);
+
+	DigestHashCallback pwhash = (string r, string u) => createDigestPassword(r, u, "secret");
+	auto ha1 = createDigestPassword("testrealm", "user", "secret");
+	string ha2 = toHexString!(LetterCase.lower)(md5Of("GET:/admin"));
+	string response = toHexString!(LetterCase.lower)(md5Of(ha1 ~ ":" ~ nonce ~ ":" ~ ha2));
+	response = response[0 .. $ - 1] ~ (response[$ - 1] == '0' ? "1" : "0");
+	bool stale;
+	string username;
+	req.headers["Authorization"] = "Digest username=\"user\", realm=\"testrealm\", nonce=\"" ~ nonce ~ "\", uri=\"/admin\", response=\"" ~ response ~ "\"";
+	assert(!checkDigest(req, info, pwhash, stale, username));
 }
 
 /**
