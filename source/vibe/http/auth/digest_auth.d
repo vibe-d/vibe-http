@@ -52,7 +52,9 @@ class DigestAuthInfo
 	NonceState checkNonce(string nonce, scope const HTTPServerRequest req)
 	{
 		auto now = Clock.currTime(UTC()).stdTime();
-		ubyte[] decoded = Base64.decode(nonce);
+		ubyte[] decoded;
+		try decoded = Base64.decode(nonce);
+		catch (Base64Exception e) return NonceState.Invalid;
 		if (decoded.length != now.sizeof + secret.length) return NonceState.Invalid;
 		auto timebytes = decoded[0 .. now.sizeof];
 		auto time = () @trusted { return (cast(typeof(now)[])timebytes)[0]; } ();
@@ -72,6 +74,21 @@ unittest
 	auto req = createTestHTTPServerRequest(URL("http://localhost/"));
 	auto nonce = authInfo.createNonce(req);
 	assert(authInfo.checkNonce(nonce, req) == NonceState.Valid);
+}
+
+unittest
+{
+	auto authInfo = new DigestAuthInfo;
+	auto req = createTestHTTPServerRequest(URL("http://localhost/"));
+	assert(authInfo.checkNonce("!!!", req) == NonceState.Invalid);
+
+	authInfo.realm = "testrealm";
+	DigestHashCallback pwhash = (string r, string u) => createDigestPassword(r, u, "secret");
+	bool stale;
+	string username;
+	req.headers["Authorization"] = "Digest username=\"user\", realm=\"testrealm\", nonce=\"!!!\", uri=\"/\", response=\"r\"";
+	assert(!checkDigest(req, authInfo, pwhash, stale, username));
+	assert(!stale);
 }
 
 private bool checkDigest(scope HTTPServerRequest req, DigestAuthInfo info, scope DigestHashCallback pwhash, out bool stale, out string username)
