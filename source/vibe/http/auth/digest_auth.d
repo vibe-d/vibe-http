@@ -95,6 +95,9 @@ private bool checkDigest(scope HTTPServerRequest req, DigestAuthInfo info, scope
 			}
 		}
 
+		if (uri != req.requestURI && uri != req.requestPath.toString)
+			throw new HTTPStatusException(HTTPStatus.badRequest, "Digest URI parameter mismatch");
+
 		if (realm != info.realm)
 			return false;
 		if (algorithm !is null && algorithm != "MD5")
@@ -113,6 +116,37 @@ private bool checkDigest(scope HTTPServerRequest req, DigestAuthInfo info, scope
 			return true;
 	}
 	return false;
+}
+
+unittest
+{
+	auto info = new DigestAuthInfo;
+	info.realm = "testrealm";
+	auto req = createTestHTTPServerRequest(URL("http://localhost/admin"));
+	auto nonce = info.createNonce(req);
+	DigestHashCallback pwhash = (string r, string u) => createDigestPassword(r, u, "secret");
+	auto ha1 = createDigestPassword("testrealm", "user", "secret");
+	bool stale;
+	string username;
+
+	string authHeader(string u)
+	{
+		string ha2 = toHexString!(LetterCase.lower)(md5Of("GET:" ~ u));
+		string response = toHexString!(LetterCase.lower)(md5Of(ha1 ~ ":" ~ nonce ~ ":" ~ ha2));
+		return "Digest username=\"user\", realm=\"testrealm\", nonce=\"" ~ nonce ~ "\", uri=\"" ~ u ~ "\", response=\"" ~ response ~ "\"";
+	}
+
+	req.headers["Authorization"] = authHeader("/public");
+	try {
+		checkDigest(req, info, pwhash, stale, username);
+		assert(false);
+	}
+	catch (HTTPStatusException e) assert(e.status == HTTPStatus.badRequest);
+	catch (Exception e) assert(false);
+
+	req.headers["Authorization"] = authHeader("/admin");
+	assert(checkDigest(req, info, pwhash, stale, username));
+	assert(username == "user");
 }
 
 /**
