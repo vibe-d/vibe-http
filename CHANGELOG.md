@@ -1,3 +1,21 @@
+1.6.4 - 2026-12-17
+==================
+
+- Fixed multiple security issues in the HTTP digest authentication implementation (reported by Indra Setiawan) - [pull #95][issue95]
+- Fixed the HTTP file server to always report last-modified time as UTC - [issue #92][issue92], [pull #93][issue93]
+
+[issue92]: https://github.com/vibe-d/vibe-http/issues/92
+[issue93]: https://github.com/vibe-d/vibe-http/issues/93
+[issue95]: https://github.com/vibe-d/vibe-http/issues/95
+
+
+1.6.3 - 2026-11-28
+==================
+
+- Fixed a possible crash for concurrent destruction and write operation on a `WebSocket` - [pull #91][issue91]
+
+[issue91]: https://github.com/vibe-d/vibe-http/issues/91
+
 1.6.3 - 2026-11-28
 ==================
 
