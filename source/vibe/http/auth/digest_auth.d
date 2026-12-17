@@ -83,15 +83,19 @@ private bool checkDigest(scope HTTPServerRequest req, DigestAuthInfo info, scope
 	if (pauth && (*pauth).startsWith("Digest ")) {
 		string realm, nonce, response, uri, algorithm;
 		foreach (param; split((*pauth)[7 .. $], ",")) {
-			auto kv = split(param, "=");
-			switch (kv[0].strip().toLower()) {
+			auto eq = param.indexOf('=');
+			if (eq <= 0) continue;
+			auto value = param[eq + 1 .. $].strip();
+			if (value.length < 2 || value[0] != '"' || value[$ - 1] != '"') continue;
+			value = value[1 .. $ - 1];
+			switch (param[0 .. eq].strip().toLower()) {
 				default: break;
-				case "realm": realm = param.stripLeft()[7..$-1]; break;
-				case "username": username = param.stripLeft()[10..$-1]; break;
-				case "nonce": nonce = kv[1][1..$-1]; break;
-				case "uri": uri = param.stripLeft()[5..$-1]; break;
-				case "response": response = kv[1][1..$-1]; break;
-				case "algorithm": algorithm = kv[1][1..$-1]; break;
+				case "realm": realm = value; break;
+				case "username": username = value; break;
+				case "nonce": nonce = value; break;
+				case "uri": uri = value; break;
+				case "response": response = value; break;
+				case "algorithm": algorithm = value; break;
 			}
 		}
 
@@ -147,6 +151,29 @@ unittest
 	req.headers["Authorization"] = authHeader("/admin");
 	assert(checkDigest(req, info, pwhash, stale, username));
 	assert(username == "user");
+}
+
+unittest
+{
+	auto info = new DigestAuthInfo;
+	info.realm = "testrealm";
+	auto req = createTestHTTPServerRequest(URL("http://localhost/"));
+	DigestHashCallback pwhash = (string r, string u) => createDigestPassword(r, u, "secret");
+	bool stale;
+	string username;
+
+	req.headers["Authorization"] = "Digest uri=\"/\",nonce=x";
+	assert(!checkDigest(req, info, pwhash, stale, username));
+
+	req.headers["Authorization"] = "Digest uri=\"/\",username";
+	assert(!checkDigest(req, info, pwhash, stale, username));
+
+	req.headers["Authorization"] = "Digest realm=\"testrealm\", uri, response=";
+	checkDigest(req, info, pwhash, stale, username).assertThrown();
+
+	req.headers["Authorization"] = "Digest =x, realm=\"testrealm\", uri=\"/\", nonce=n, response=\"r\"";
+	assert(!checkDigest(req, info, pwhash, stale, username));
+	assert(username == "");
 }
 
 /**
