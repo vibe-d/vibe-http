@@ -325,6 +325,11 @@ class HTTPClientSettings {
 	*/
 	string tlsPeerName;
 
+	/** Maximum number of bytes in a single line of the response header,
+		including the status line.
+	*/
+	size_t maxResponseHeaderLineSize = 16_384;
+
 	@property HTTPClientSettings dup()
 	const @safe {
 		auto ret = new HTTPClientSettings;
@@ -424,6 +429,7 @@ unittest { // test read timeout
 final class HTTPClient {
 	@safe:
 
+	deprecated("Use `HTTPClientSettings.maxResponseHeaderLineSize` instead.")
 	enum maxHeaderLineLength = 4096;
 
 	private {
@@ -876,7 +882,7 @@ private void performCONNECT(S)(S stream, string host, ushort port)
 	scope request_allocator = createRequestAllocator();
 	scope (exit) freeRequestAllocator(request_allocator);
 
-	auto stln = () @trusted { return cast(string)stream.readLine(maxHeaderLineLength, "\r\n", request_allocator); } ();
+	auto stln = () @trusted { return cast(string)stream.readLine(m_settings.maxResponseHeaderLineSize, "\r\n", request_allocator); } ();
 
 	auto parts = stln.split(' ');
 	enforce(parts.length >= 2 && parts[0].length >= 5 && parts[0][0 .. 5] == "HTTP/",
@@ -886,7 +892,7 @@ private void performCONNECT(S)(S stream, string host, ushort port)
 	catch (ConvException) enforce(false, "Invalid CONNECT response from proxy: " ~ stln);
 
 	InetHeaderMap headers;
-	parseRFC5322Header(stream, headers, maxHeaderLineLength, request_allocator, false);
+	parseRFC5322Header(stream, headers, m_settings.maxResponseHeaderLineSize, request_allocator, false);
 
 	if (status == HTTPStatus.proxyAuthenticationRequired)
 		throw new HTTPStatusException(HTTPStatus.proxyAuthenticationRequired, "Proxy authentication required for CONNECT " ~ authority ~ ".");
@@ -1184,7 +1190,7 @@ final class HTTPClientResponse : HTTPResponse {
 
 		// read and parse status line ("HTTP/#.# #[ $]\r\n")
 		logTrace("HTTP client reading status line");
-		string stln = () @trusted { return cast(string)m_client.m_stream.readLine(HTTPClient.maxHeaderLineLength, "\r\n", alloc); } ();
+		string stln = () @trusted { return cast(string)m_client.m_stream.readLine(m_client.m_settings.maxResponseHeaderLineSize, "\r\n", alloc); } ();
 		logTrace("stln: %s", stln);
 		this.httpVersion = parseHTTPVersion(stln);
 
@@ -1198,7 +1204,7 @@ final class HTTPClientResponse : HTTPResponse {
 		}
 
 		// read headers until an empty line is hit
-		parseRFC5322Header(m_client.m_stream, this.headers, HTTPClient.maxHeaderLineLength, alloc, false);
+		parseRFC5322Header(m_client.m_stream, this.headers, m_client.m_settings.maxResponseHeaderLineSize, alloc, false);
 
 		logTrace("---------------------");
 		logTrace("HTTP client response:");

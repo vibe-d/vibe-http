@@ -1,0 +1,3 @@
+name "tests"
+description "HTTP client response header line size limit"
+dependency "vibe-http" path="../../"
