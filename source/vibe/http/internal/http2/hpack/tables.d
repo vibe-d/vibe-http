@@ -217,11 +217,21 @@ HTTP2SettingValue computeEntrySize(HTTP2HeaderTableField f) @safe
 
 private struct DynamicTable {
 	private {
-		// default table is 4096 octs. / n. octets of an empty HTTP2HeaderTableField struct (32)
-		RingBuffer!(HTTP2HeaderTableField, DEFAULT_DYNAMIC_TABLE_SIZE / HTTP2HeaderTableField.sizeof, false) m_table;
+		// minimum size of an entry as per RFC 7541, section 4.1: the entry
+		// size is name.length + value.length + 32 octets, so even an empty
+		// header field occupies 32 octets of the dynamic table
+		enum minEntrySize = 32;
+
+		// default table is 4096 octets; sized to hold the maximum possible
+		// number of entries (4096 / 32 == 128) instead of
+		// DEFAULT_DYNAMIC_TABLE_SIZE / HTTP2HeaderTableField.sizeof (85), which
+		// overflowed once more than 85 entries were inserted (see the
+		// unittest below)
+		RingBuffer!(HTTP2HeaderTableField, DEFAULT_DYNAMIC_TABLE_SIZE / minEntrySize, false) m_table;
 
 		// extra table is a circular buffer, initially empty, used when
-		// maxsize > DEFAULT_DYNAMIC_TABLE_SIZE
+		// maxsize > DEFAULT_DYNAMIC_TABLE_SIZE or when the default table
+		// is full; grown lazily in insert() as entries are added
 		RingBuffer!HTTP2HeaderTableField m_extraTable;
 
 		// as defined in SETTINGS_HEADER_TABLE_SIZE
@@ -240,11 +250,6 @@ private struct DynamicTable {
 	this(HTTP2SettingValue ms) @trusted nothrow
 	{
 		m_maxsize = ms;
-
-		if (ms > DEFAULT_DYNAMIC_TABLE_SIZE) {
-			m_extraTable.capacity = (ms - DEFAULT_DYNAMIC_TABLE_SIZE) / HTTP2HeaderTableField
-				.sizeof;
-		}
 	}
 
 	@property void dispose() nothrow
@@ -283,8 +288,17 @@ private struct DynamicTable {
 			remove();
 		}
 
-		// insert
-		if (m_size + nsize > DEFAULT_DYNAMIC_TABLE_SIZE) {
+		// insert; entries that do not fit into the 4096 octet budget go to
+		// the extra table. The full check is defense in depth: the fixed
+		// table is sized to hold the maximum possible number of entries
+		// (4096 / 32), but an entry must never be written into a full
+		// fixed-capacity ring buffer, no matter how m_maxsize evolves or
+		// how entry sizes are accounted.
+		if (m_size + nsize > DEFAULT_DYNAMIC_TABLE_SIZE || m_table.full) {
+			// grow the extra table lazily; it needs at most
+			// (m_maxsize - DEFAULT_DYNAMIC_TABLE_SIZE) / 32 slots
+			if (m_extraTable.full)
+				m_extraTable.capacity = m_extraTable.capacity * 2 + 1;
 			m_extraTable.put(header);
 			m_extraIndex++;
 		} else {
@@ -322,6 +336,144 @@ private struct DynamicTable {
 	{
 		m_maxsize = sz;
 	}
+}
+
+/*
+	Regression test: out-of-bounds write in DynamicTable, triggerable via
+	a single crafted HEADERS frame.
+
+	The dynamic table is implemented as a FIXED-capacity
+	RingBuffer!(HTTP2HeaderTableField, N, false) whose slot count N was derived
+	from the in-memory struct size (DEFAULT_DYNAMIC_TABLE_SIZE /
+	HTTP2HeaderTableField.sizeof, i.e. 4096 / 48 == 85 slots). However, RFC 7541
+	section 4.1 defines the table size of an entry as name.length + value.length
+	+ 32 octets, so even a header field with an empty name and value occupies
+	32 octets. A 4096 octet dynamic table can therefore legitimately hold up to
+	4096 / 32 == 128 entries - up to 43 more than the fixed ring buffer provides
+	slots for.
+
+	DynamicTable.insert() routes entries by their RFC octet size (entries go to
+	m_table while m_size + nsize <= 4096), so inserting 86 minimum-size entries
+	(each encoded on the wire as a 3-byte literal-with-incremental-indexing
+	"0x40 0x00 0x00", e.g. one peer-supplied HEADERS frame) attempts an
+	86th put into the 85-slot ring buffer. The RingBuffer's only guard is
+	`assert(m_fill < m_buffer.length)`:
+
+	  - With bounds checks enabled this aborts the whole process
+	    (assertion failure inside library code).
+	  - Compiled with `-boundscheck=off` (asserts removed), the insertion
+	    corrupts the buffer bookkeeping (m_fill > capacity) and subsequently
+	    reads/writes peer-controlled HTTP2HeaderTableField structs (name,
+	    value and TaggedUnion payload) outside the valid buffer region -
+	    an out-of-bounds write of peer-controlled
+	    data over adjacent memory, including DynamicTable's own fields
+	    (m_extraTable slice, m_maxsize, m_size, index bookkeeping).
+
+	The same struct-size-based sizing also under-provisioned m_extraTable
+	((ms - 4096) / HTTP2HeaderTableField.sizeof slots for what can be up to
+	(ms - 4096) / 32 entries) and eagerly allocated it from
+	SETTINGS_HEADER_TABLE_SIZE-influenced values.
+
+	The fix enforces that:
+	  1. The fixed ring buffer is sized by the RFC minimum entry size of
+	     32 octets (4096 / 32 == 128 slots), so it can always hold every
+	     entry that fits into the default 4096 octet budget.
+	  2. insert() never overflows: if the fixed table is full, the entry
+	     falls back to the dynamically grown extra table (defense in depth,
+	     also covering dynamic table size updates that raise m_maxsize
+	     beyond DEFAULT_DYNAMIC_TABLE_SIZE).
+	  3. The extra table is grown lazily to exactly the number of entries
+	     actually stored, instead of being pre-sized by struct size.
+*/
+unittest {
+	// sizeof(HTTP2HeaderTableField) (48) is larger than the RFC minimum entry
+	// size of 32 octets, which is what made the pre-fix ring buffer overflow.
+	static assert(HTTP2HeaderTableField.sizeof > 32);
+
+	// minimum-size entry: empty name + empty value -> 32 octets per RFC 7541
+	auto empty = HTTP2HeaderTableField("", "");
+	assert(computeEntrySize(empty) == 32);
+
+	DynamicTable dt = DynamicTable(DEFAULT_DYNAMIC_TABLE_SIZE);
+
+	// 200 minimum-size entries: 200 * 32 = 6400 octets, far more than both
+	// the 4096 octet budget and the pre-fix ring capacity of 85 slots. The
+	// 86th insertion used to hit the assert-only overflow guard of the
+	// fixed-capacity RingBuffer.
+	foreach (i; 0 .. 200) {
+		dt.insert(empty);
+		// octet budget must never be exceeded
+		assert(dt.size <= DEFAULT_DYNAMIC_TABLE_SIZE);
+		// at most 4096 / 32 == 128 entries can be live at any time
+		assert(dt.index <= DEFAULT_DYNAMIC_TABLE_SIZE / 32);
+	}
+
+	// steady state: table full with the maximum possible number of entries,
+	// oldest entries continuously evicted (FIFO)
+	assert(dt.size == DEFAULT_DYNAMIC_TABLE_SIZE);
+	assert(dt.index == DEFAULT_DYNAMIC_TABLE_SIZE / 32);
+
+	// newest entry is retrievable at the highest dynamic table index
+	auto marker = HTTP2HeaderTableField("marker", "value");
+	dt.insert(marker);
+	assert(dt.size <= DEFAULT_DYNAMIC_TABLE_SIZE);
+	assert(dt[dt.index].name == "marker");
+	assert(dt[dt.index].valueString == "value");
+
+	// eviction/FIFO semantics on a small table with distinct entries
+	// ("one"/"two"/"three" occupy 35/35/37 octets; a 72 octet table holds
+	// exactly two of them)
+	DynamicTable small = DynamicTable(72);
+	small.insert(HTTP2HeaderTableField("one", ""));
+	small.insert(HTTP2HeaderTableField("two", ""));
+	small.insert(HTTP2HeaderTableField("three", "")); // evicts "one"
+	assert(small.index == 2);
+	assert(small.size == 72);
+	assert(small[1].name == "two"); // lowest index = oldest live entry
+	assert(small[2].name == "three"); // highest index = newest entry
+
+	// same scenario through the public IndexingTable interface
+	IndexingTable itable = IndexingTable(DEFAULT_DYNAMIC_TABLE_SIZE);
+	foreach (i; 0 .. 200)
+		itable.insert(empty);
+	assert(itable.size <= STATIC_TABLE_SIZE + DEFAULT_DYNAMIC_TABLE_SIZE / 32 + 1);
+
+	auto imarker = HTTP2HeaderTableField("marker", "value");
+	itable.insert(imarker);
+	assert(itable.size <= STATIC_TABLE_SIZE + DEFAULT_DYNAMIC_TABLE_SIZE / 32 + 1);
+	assert(itable[STATIC_TABLE_SIZE + 1].name == "marker");
+	assert(itable[STATIC_TABLE_SIZE + 1].valueString == "value");
+}
+
+// defense in depth: a dynamic table size update that raises the maximum
+// above the default must not overflow the fixed ring buffer either; entries
+// beyond the 4096 octet budget have to spill into the lazily grown extra table
+unittest {
+	DynamicTable dt = DynamicTable(DEFAULT_DYNAMIC_TABLE_SIZE);
+	dt.updateSize(DEFAULT_DYNAMIC_TABLE_SIZE * 4);
+
+	auto empty = HTTP2HeaderTableField("", "");
+	foreach (i; 0 .. 512) { // 512 * 32 == 16384 octets == 4 * 4096
+		dt.insert(empty);
+		assert(dt.size <= DEFAULT_DYNAMIC_TABLE_SIZE * 4);
+		// the fixed table never holds more than 4096 / 32 == 128 entries,
+		// everything beyond that spills into the (lazily grown) extra table
+		assert(dt.index <= DEFAULT_DYNAMIC_TABLE_SIZE / 32);
+		assert(dt.index + dt.m_extraIndex == i + 1);
+	}
+
+	// all entries exceeding the default budget live in the extra table
+	assert(dt.index == DEFAULT_DYNAMIC_TABLE_SIZE / 32);
+	assert(dt.size == DEFAULT_DYNAMIC_TABLE_SIZE * 4);
+	assert(dt.m_extraIndex == 512 - DEFAULT_DYNAMIC_TABLE_SIZE / 32);
+
+	// shrinking the maximum size evicts extra-table entries first and
+	// drains everything back down to the new budget
+	dt.updateSize(DEFAULT_DYNAMIC_TABLE_SIZE);
+	dt.insert(empty);
+	assert(dt.size <= DEFAULT_DYNAMIC_TABLE_SIZE);
+	assert(dt.index <= DEFAULT_DYNAMIC_TABLE_SIZE / 32);
+	assert(dt.m_extraIndex == 0);
 }
 
 unittest {
