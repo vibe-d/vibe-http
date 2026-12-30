@@ -59,8 +59,16 @@ struct HTTP2FrameStreamDependency {
 		return streamId != 0;
 	}
 
-	void fill(R)(ref R src) @safe @nogc if (is(ElementType!R : ubyte))
+	/// not @nogc: the error path allocates an HTTP2Exception
+	void fill(R)(ref R src) @safe if (is(ElementType!R : ubyte))
 	{
+		// the range primitives used below are guarded by asserts only, so the
+		// required input size must be validated against the actual input first;
+		// 4 bytes are needed for the promised stream id (PUSH_PROMISE),
+		// 5 bytes for the stream dependency plus weight otherwise
+		enforceHTTP2(src.length >= (isPushPromise ? 4 : 5),
+			"Insufficient input for stream dependency", HTTP2Error.PROTOCOL_ERROR);
+
 		uint first = src.takeExactly(4).fromBytes(4);
 		exclusive = first & (cast(ulong)1 << 32);
 		streamId = first & ((cast(ulong)1 << 32) - 1);
@@ -97,7 +105,14 @@ void unpackHTTP2Frame(R, T)(ref R payloadDst, T src, HTTP2FrameHeader header, re
 	switch (header.type) {
 		case HTTP2FrameType.DATA:
 			if (header.flags & 0x8) { // padding is set, first bit is pad length
-				len -= cast(size_t)src.front + 1;
+				// the frame must actually contain the pad length octet; checking
+				// `len` first also keeps `src.front` from reading an empty range
+				enforceHTTP2(len >= 1 && src.length >= 1,
+					"Frame payload too small for pad length", HTTP2Error.PROTOCOL_ERROR);
+				auto pad = cast(size_t)src.front;
+				// `len -= pad + 1` must not underflow
+				enforceHTTP2(pad + 1 <= len, "Invalid pad length", HTTP2Error.PROTOCOL_ERROR);
+				len -= pad + 1;
 				src.popFront();
 				enforceHTTP2(src.length >= len, "Invalid pad length", HTTP2Error.PROTOCOL_ERROR);
 			}
@@ -112,11 +127,22 @@ void unpackHTTP2Frame(R, T)(ref R payloadDst, T src, HTTP2FrameHeader header, re
 
 		case HTTP2FrameType.HEADERS:
 			if (header.flags & 0x8) { // padding is set, first bit is pad length
-				len -= cast(size_t)src.front + 1;
+				// the frame must actually contain the pad length octet; checking
+				// `len` first also keeps `src.front` from reading an empty range
+				enforceHTTP2(len >= 1 && src.length >= 1,
+					"Frame payload too small for pad length", HTTP2Error.PROTOCOL_ERROR);
+				auto pad = cast(size_t)src.front;
+				// `len -= pad + 1` must not underflow
+				enforceHTTP2(pad + 1 <= len, "Invalid pad length", HTTP2Error.PROTOCOL_ERROR);
+				len -= pad + 1;
 				src.popFront();
 				enforceHTTP2(src.length >= len, "Invalid pad length", HTTP2Error.PROTOCOL_ERROR);
 			}
 			if (header.flags & 0x20) { // priority is set, fill `sdep`
+				// the 5-byte stream dependency must be present so that
+				// `len -= 5` cannot underflow
+				enforceHTTP2(len >= 5, "Frame payload too small for stream priority",
+					HTTP2Error.PROTOCOL_ERROR);
 				sdep.fill(src);
 				len -= 5;
 			}
@@ -163,10 +189,21 @@ void unpackHTTP2Frame(R, T)(ref R payloadDst, T src, HTTP2FrameHeader header, re
 
 		case HTTP2FrameType.PUSH_PROMISE:
 			if (header.flags & 0x8) { // padding is set, first bit is pad length
-				len -= cast(size_t)src.front + 1;
+				// the frame must actually contain the pad length octet; checking
+				// `len` first also keeps `src.front` from reading an empty range
+				enforceHTTP2(len >= 1 && src.length >= 1,
+					"Frame payload too small for pad length", HTTP2Error.PROTOCOL_ERROR);
+				auto pad = cast(size_t)src.front;
+				// `len -= pad + 1` must not underflow
+				enforceHTTP2(pad + 1 <= len, "Invalid pad length", HTTP2Error.PROTOCOL_ERROR);
+				len -= pad + 1;
 				src.popFront();
 				enforceHTTP2(src.length >= len, "Invalid pad length", HTTP2Error.PROTOCOL_ERROR);
 			}
+			// the 4-byte promised stream id must be present so that
+			// `len -= 4` cannot underflow
+			enforceHTTP2(len >= 4, "Frame payload too small for promised stream id",
+				HTTP2Error.PROTOCOL_ERROR);
 			sdep.isPushPromise = true;
 			sdep.fill(src);
 			len -= 4;
@@ -230,6 +267,178 @@ void unpackHTTP2Frame(R, T)(ref R payloadDst, T src, HTTP2FrameHeader header, re
 			enforceHTTP2(false, "Invalid frame header unpacked.", HTTP2Error.PROTOCOL_ERROR);
 			break;
 	}
+}
+
+/* Regression tests: integer underflow in the PADDED / PRIORITY /
+	PUSH_PROMISE decoding of `unpackHTTP2Frame`, triggerable by any HTTP/2
+	peer with minimal malformed frames.
+
+
+	`unpackHTTP2Frame` tracks the bytes still belonging to the (de-chunked)
+	payload in the `size_t len` variable and subtracts peer-controlled
+	frame fields from it without first verifying that the frame actually
+	contains the bytes that are being subtracted:
+
+		1. `PADDED` DATA/HEADERS/PUSH_PROMISE frames with `payloadLength == 0`
+			read the pad-length octet via `src.front` on an empty payload range
+			and computed `len -= padLength + 1`. Reading `front` of, or popping,
+			an empty range is guarded by asserts only in Phobos: with bounds
+			checks enabled this aborts the server with an `AssertError`, and
+			with `-boundscheck=off` it reads out of bounds and wraps
+			`src.length` to `size_t.max`. `len` underflows to roughly
+			`size_t.max` as well, so the following
+			`enforceHTTP2(src.length >= len)` compared `size_t.max >= size_t.max`
+			and passed, letting `src.takeExactly(len)` build a ~2^64-octet slice.
+		2. `HEADERS` frames with the `PRIORITY` flag called `sdep.fill(src)`,
+			which consumes 5 bytes, and then computed `len -= 5` without
+			checking `len >= 5`, underflowing `len` whenever fewer than
+			5 payload bytes remained (payload lengths 1-4, or after the padding
+			subtraction).
+		3. `PUSH_PROMISE` frames computed `len -= 4` for the promised stream id
+			without checking `len >= 4`, underflowing `len` in the same way.
+
+	The wrapped `len` was then fed to `src.takeExactly(len)`, which slices the
+	source range with `src[0 .. len]`: with `-boundscheck=off` (typical of
+	production `-release` builds) this silently produces an out-of-bounds view
+	of the whole address space that is then copied into the frame payload
+	buffer - a remotely triggerable SIGSEGV once the copy faults, disclosing
+	whatever heap memory the copy traversed before the fault.
+
+	The fix enforces, before each subtraction, what RFC 7540 §6.1, §6.2 and
+	§6.6 require (otherwise the connection is closed with a GOAWAY carrying
+	`PROTOCOL_ERROR`):
+		- `PADDED` frames must carry at least the pad-length octet (checked
+			against both the declared `len` and the actual input range) and
+			`padLength + 1 <= len` must hold before `len -= padLength + 1`,
+		- `HEADERS` frames with the `PRIORITY` flag must carry the 5-byte
+			stream dependency (`len >= 5` before `sdep.fill(src)`/`len -= 5`),
+		- `PUSH_PROMISE` frames must carry the 4-byte promised stream id
+			(`len >= 4` before `sdep.fill(src)`/`len -= 4`),
+		- `HTTP2FrameStreamDependency.fill` validates the available input
+			length itself instead of relying on assert-only range primitives.
+	Every malformed frame below previously crashed, aborted or read out of
+	bounds; they must now all be rejected with an `HTTP2Exception`.
+*/
+unittest {
+	import vibe.internal.array : FixedAppender;
+	import std.exception : assertThrown;
+
+	FixedAppender!(ubyte[], 4) payloadDst;
+	bool endStream = false;
+	bool endHeaders = false;
+	bool ack = false;
+	HTTP2FrameStreamDependency sdep;
+	ubyte[] frame;
+
+	// DATA PADDED with payloadLength == 0: no pad-length octet exists,
+	// `len -= padLength + 1` wrapped `len` to ~size_t.max.
+	payloadDst.clear;
+	frame = [0, 0, 0, 0, 0x08, 0, 0, 0, 1];
+	assertThrown!HTTP2Exception(
+		payloadDst.unpackHTTP2Frame(frame, endStream, endHeaders, ack, sdep));
+	assert(payloadDst.data == []);
+
+	// HEADERS PADDED with payloadLength == 0: same underflow.
+	payloadDst.clear;
+	frame = [0, 0, 0, 1, 0x08, 0, 0, 0, 1];
+	assertThrown!HTTP2Exception(
+		payloadDst.unpackHTTP2Frame(frame, endStream, endHeaders, ack, sdep));
+	assert(payloadDst.data == []);
+
+	// PUSH_PROMISE PADDED with payloadLength == 0: same underflow.
+	payloadDst.clear;
+	frame = [0, 0, 0, 5, 0x08, 0, 0, 0, 1];
+	assertThrown!HTTP2Exception(
+		payloadDst.unpackHTTP2Frame(frame, endStream, endHeaders, ack, sdep));
+	assert(payloadDst.data == []);
+
+	// HEADERS PRIORITY with payloadLength == 1: `sdep.fill(src)` consumed
+	// 5 bytes from a 1-byte payload and `len -= 5` wrapped `len`.
+	payloadDst.clear;
+	frame = [0, 0, 1, 1, 0x20, 0, 0, 0, 1, 0x00];
+	assertThrown!HTTP2Exception(
+		payloadDst.unpackHTTP2Frame(frame, endStream, endHeaders, ack, sdep));
+	assert(payloadDst.data == []);
+
+	// HEADERS PADDED + PRIORITY where the pad-length octet consumes the whole
+	// payload: nothing remains for the 5-byte stream dependency, so the
+	// `len -= 5` underflowed (here from an already-reduced `len`).
+	payloadDst.clear;
+	frame = [0, 0, 2, 1, 0x28, 0, 0, 0, 1, 0x01, 0x00];
+	assertThrown!HTTP2Exception(
+		payloadDst.unpackHTTP2Frame(frame, endStream, endHeaders, ack, sdep));
+	assert(payloadDst.data == []);
+
+	// PUSH_PROMISE with payloadLength == 3, PADDED with padLength == 0: only
+	// 2 bytes remain after padding, but the 4-byte promised stream id is
+	// subtracted, wrapping `len`.
+	payloadDst.clear;
+	frame = [0, 0, 3, 5, 0x08, 0, 0, 0, 1, 0x00, 0, 0, 0, 2];
+	assertThrown!HTTP2Exception(
+		payloadDst.unpackHTTP2Frame(frame, endStream, endHeaders, ack, sdep));
+	assert(payloadDst.data == []);
+
+	// DATA PADDED with padLength + 1 > payloadLength (non-empty frame): the
+	// `padLength + 1 <= len` check must reject this up front (before the fix
+	// this was only caught by the wrapped `src.length >= len` comparison of a
+	// size_t.max `len` against a valid `src.length`).
+	payloadDst.clear;
+	frame = [0, 0, 2, 0, 0x08, 0, 0, 0, 1, 0x02, 0x00];
+	assertThrown!HTTP2Exception(
+		payloadDst.unpackHTTP2Frame(frame, endStream, endHeaders, ack, sdep));
+	assert(payloadDst.data == []);
+
+	// Boundary-valid DATA PADDED frame: padLength == payloadLength - 1, the
+	// payload consists of the pad-length octet plus padding only. Regression
+	// guard: this stays a valid (empty) payload, not a rejection.
+	payloadDst.clear;
+	frame = [0, 0, 2, 0, 0x08, 0, 0, 0, 1, 0x01, 0x00];
+	payloadDst.unpackHTTP2Frame(frame, endStream, endHeaders, ack, sdep);
+	assert(payloadDst.data == []);
+
+	// valid frames still decode unchanged:
+
+	// DATA PADDED: pad-length octet 2, payload "abc", 2 padding octets.
+	payloadDst.clear;
+	frame = [0, 0, 6, 0, 0x08, 0, 0, 0, 1, 0x02, 0x61, 0x62, 0x63, 0, 0];
+	payloadDst.unpackHTTP2Frame(frame, endStream, endHeaders, ack, sdep);
+	assert(payloadDst.data == [0x61, 0x62, 0x63]); // "abc"
+
+	// HEADERS PRIORITY: 5-byte stream dependency (stream 2, weight 5) plus a
+	// 4-byte header block fragment.
+	payloadDst.clear;
+	sdep = HTTP2FrameStreamDependency.init;
+	frame = [0, 0, 9, 1, 0x20, 0, 0, 0, 1, 0, 0, 0, 2, 0x05, 0x68, 0x69, 0x6a, 0x6b];
+	payloadDst.unpackHTTP2Frame(frame, endStream, endHeaders, ack, sdep);
+	assert(sdep.streamId == 2 && sdep.weight == 5 && !sdep.exclusive);
+	assert(payloadDst.data == [0x68, 0x69, 0x6a, 0x6b]); // "hijk"
+
+	// HEADERS PADDED + PRIORITY with all fields present: pad-length octet 2,
+	// stream dependency (stream 2, weight 5), 2-byte fragment, 2 padding octets.
+	payloadDst.clear;
+	sdep = HTTP2FrameStreamDependency.init;
+	frame = [0, 0, 10, 1, 0x28, 0, 0, 0, 1, 0x02, 0, 0, 0, 2, 0x05, 0x78, 0x79, 0, 0];
+	payloadDst.unpackHTTP2Frame(frame, endStream, endHeaders, ack, sdep);
+	assert(sdep.streamId == 2 && sdep.weight == 5);
+	assert(payloadDst.data == [0x78, 0x79]); // "xy"
+
+	// PUSH_PROMISE without padding: 4-byte promised stream id (stream 2) plus
+	// a 4-byte header block fragment.
+	payloadDst.clear;
+	sdep = HTTP2FrameStreamDependency.init;
+	frame = [0, 0, 8, 5, 0, 0, 0, 0, 5, 0, 0, 0, 2, 4, 4, 4, 4];
+	payloadDst.unpackHTTP2Frame(frame, endStream, endHeaders, ack, sdep);
+	assert(sdep.streamId == 2);
+	assert(payloadDst.data == [4, 4, 4, 4]);
+
+	// PUSH_PROMISE PADDED, boundary-valid: pad-length octet 1, 4-byte promised
+	// stream id (stream 2), 3-byte fragment, 1 padding octet.
+	payloadDst.clear;
+	sdep = HTTP2FrameStreamDependency.init;
+	frame = [0, 0, 9, 5, 0x08, 0, 0, 0, 5, 0x01, 0, 0, 0, 2, 4, 4, 4, 0];
+	payloadDst.unpackHTTP2Frame(frame, endStream, endHeaders, ack, sdep);
+	assert(sdep.streamId == 2);
+	assert(payloadDst.data == [4, 4, 4]);
 }
 
 unittest {
